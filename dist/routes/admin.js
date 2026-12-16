@@ -2,14 +2,11 @@ import { Router } from 'express';
 import { randomBytes } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import multer from 'multer';
-import path from 'node:path';
-import fs from 'node:fs';
 import { db, logAudit } from '../db/database.js';
+import { docsDir } from '../storage.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 const router = Router();
 router.use(requireAuth, requireRole('admin'));
-const docsDir = path.resolve(process.cwd(), 'uploads', 'docs');
-fs.mkdirSync(docsDir, { recursive: true });
 const docStorage = multer.diskStorage({
     destination: (_req, _file, cb) => cb(null, docsDir),
     filename: (_req, file, cb) => {

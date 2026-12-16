@@ -4,55 +4,47 @@ import fs from 'node:fs';
 import path from 'node:path';
 import bcrypt from 'bcryptjs';
 
-const uploadsDir = path.resolve(process.cwd(), 'uploads');
-const docsDir = path.resolve(uploadsDir, 'docs');
-const photosDir = path.resolve(uploadsDir, 'photos');
-const studentsDir = path.resolve(uploadsDir, 'students');
-
-for (const dir of [uploadsDir, docsDir, photosDir, studentsDir]) {
-  fs.mkdirSync(dir, { recursive: true });
-}
-
-const connectionString = process.env.DATABASE_URL;
-if (!connectionString) {
-  throw new Error('DATABASE_URL is required. Set the Supabase PostgreSQL connection string in unified-backend/.env.');
-}
-
-const parsedConnection = new URL(connectionString);
-if (!parsedConnection.searchParams.has('sslmode')) {
-  parsedConnection.searchParams.set('sslmode', 'require');
-}
-const sslMode = parsedConnection.searchParams.get('sslmode');
-const hasCustomRootCert = parsedConnection.searchParams.has('sslrootcert') || Boolean(process.env.PGSSLROOTCERT);
-if (
-  !parsedConnection.searchParams.has('uselibpqcompat') &&
-  !hasCustomRootCert &&
-  process.env.DB_SSL_REJECT_UNAUTHORIZED !== 'true' &&
-  (sslMode === 'require' || sslMode === 'prefer')
-) {
-  // Supabase's Postgres proxy/chain is not in Node's default CA store; use libpq sslmode=require semantics unless a custom CA or verify-full is configured.
-  parsedConnection.searchParams.set('uselibpqcompat', 'true');
-}
-const pool = new Pool({
-  connectionString: parsedConnection.toString(),
-  max: Number(process.env.DB_POOL_MAX || 5),
-  // Supabase proxies and network middleboxes can expire quiet sockets. Retire
-  // idle sockets promptly and rotate older connections before they go stale.
-  idleTimeoutMillis: Number(process.env.DB_IDLE_TIMEOUT_MS || 10000),
-  maxLifetimeSeconds: Number(process.env.DB_MAX_LIFETIME_SECONDS || 300),
-  connectionTimeoutMillis: 15000,
-  keepAlive: true,
-  keepAliveInitialDelayMillis: 10000
-});
-pool.on('error', (err) => {
-  // pg-pool removes the failed idle client and reconnects on the next query.
-  if ((err as NodeJS.ErrnoException).code === 'ECONNRESET') {
-    console.warn('Postgres closed an idle connection; the pool discarded it and will reconnect on the next query.');
-    return;
-  }
-  console.error('Postgres idle pool client error:', err.message);
-});
+let pool: Pool | undefined;
 let transactionClient: PoolClient | undefined;
+
+function getPool(): Pool {
+  if (pool) return pool;
+  const connectionString = process.env.DATABASE_URL;
+  if (!connectionString) {
+    throw new Error('DATABASE_URL is not configured. Add it to the Vercel project environment variables.');
+  }
+
+  const parsedConnection = new URL(connectionString);
+  if (!parsedConnection.searchParams.has('sslmode')) parsedConnection.searchParams.set('sslmode', 'require');
+  const sslMode = parsedConnection.searchParams.get('sslmode');
+  const hasCustomRootCert = parsedConnection.searchParams.has('sslrootcert') || Boolean(process.env.PGSSLROOTCERT);
+  if (
+    !parsedConnection.searchParams.has('uselibpqcompat') &&
+    !hasCustomRootCert &&
+    process.env.DB_SSL_REJECT_UNAUTHORIZED !== 'true' &&
+    (sslMode === 'require' || sslMode === 'prefer')
+  ) {
+    parsedConnection.searchParams.set('uselibpqcompat', 'true');
+  }
+
+  pool = new Pool({
+    connectionString: parsedConnection.toString(),
+    max: Number(process.env.DB_POOL_MAX || 5),
+    idleTimeoutMillis: Number(process.env.DB_IDLE_TIMEOUT_MS || 10000),
+    maxLifetimeSeconds: Number(process.env.DB_MAX_LIFETIME_SECONDS || 300),
+    connectionTimeoutMillis: 15000,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 10000
+  });
+  pool.on('error', (err) => {
+    if ((err as NodeJS.ErrnoException).code === 'ECONNRESET') {
+      console.warn('Postgres closed an idle connection; the pool discarded it and will reconnect on the next query.');
+      return;
+    }
+    console.error('Postgres idle pool client error:', err.message);
+  });
+  return pool;
+}
 
 function postgresPlaceholders(sql: string): string {
   let index = 0;
@@ -62,7 +54,7 @@ function postgresPlaceholders(sql: string): string {
 export const db = {
   prepare(sql: string, client?: PoolClient) {
     const text = postgresPlaceholders(sql);
-    const executor = client ?? transactionClient ?? pool;
+    const executor = client ?? transactionClient ?? getPool();
     return {
       async all<T extends QueryResultRow = any>(...params: unknown[]): Promise<T[]> {
         return (await executor.query<T>(text, params)).rows;
@@ -77,13 +69,13 @@ export const db = {
     };
   },
   async exec(sql: string): Promise<void> {
-    await pool.query(sql);
+    await getPool().query(sql);
   },
   connect(): Promise<PoolClient> {
-    return pool.connect();
+    return getPool().connect();
   },
   close(): Promise<void> {
-    return pool.end();
+    return pool?.end() || Promise.resolve();
   }
 };
 
@@ -112,7 +104,7 @@ export async function initDatabase(): Promise<void> {
   if (idColumn && idColumn.data_type !== 'text') {
     throw new Error('The Supabase project has the older UUID schema. Because the project is empty, reset the old app tables and reapply supabase/migrations/001_init.sql before starting the backend.');
   }
-  const client = await pool.connect();
+  const client = await getPool().connect();
   transactionClient = client;
   try {
     await client.query('BEGIN');

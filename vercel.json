@@ -1,0 +1,9 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "express",
+  "functions": {
+    "src/server.ts": {
+      "includeFiles": "supabase/migrations/001_init.sql"
+    }
+  }
+}

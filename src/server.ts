@@ -2,21 +2,30 @@ import 'dotenv/config';
 import 'express-async-errors';
 import express from 'express';
 import cors from 'cors';
-import path from 'node:path';
-import { initDatabase } from './db/database.js';
+import { initDatabase, db } from './db/database.js';
+import { uploadsDir } from './storage.js';
 import authRoutes from './routes/auth.js';
 import adminRoutes from './routes/admin.js';
 import teacherRoutes from './routes/teacher.js';
 import studentRoutes from './routes/student.js';
 import noticeRoutes from './routes/notices.js';
 
-await initDatabase();
-
 const app = express();
 const PORT = Number(process.env.PORT || 5000);
 const allowedOrigins = (process.env.CORS_ORIGINS || 'http://localhost:3001,http://localhost:3002')
   .split(',')
-  .map(s => s.trim());
+  .map((s) => s.trim());
+
+let databaseInitialization: Promise<void> | undefined;
+function ensureDatabase(): Promise<void> {
+  if (!databaseInitialization) {
+    databaseInitialization = initDatabase().catch((error) => {
+      databaseInitialization = undefined;
+      throw error;
+    });
+  }
+  return databaseInitialization;
+}
 
 app.use(cors({
   origin: (origin, callback) => {
@@ -33,32 +42,57 @@ app.use(cors({
 
 app.use(express.json({ limit: '15mb' }));
 app.use(express.urlencoded({ extended: true, limit: '15mb' }));
+app.use('/uploads', express.static(uploadsDir));
 
-// Static file serving for uploaded photos & documents
-app.use('/uploads', express.static(path.resolve(process.cwd(), 'uploads')));
+const healthHandler: express.RequestHandler = (_req, res) => {
+  res.json({ status: 'ok', service: 'SOS Katol Unified School ERP Backend', timestamp: new Date().toISOString() });
+};
+// Keep the short health URL used by the Vercel deployment, and the API URL
+// used by the web apps. Liveness does not depend on database availability.
+app.get('/health', healthHandler);
+app.get('/api/health', healthHandler);
 
-// Health Check
-app.get('/api/health', (_req, res) => {
-  res.json({
-    status: 'ok',
-    service: 'SOS Katol Unified School ERP Backend',
-    timestamp: new Date().toISOString()
+app.get('/ready', async (_req, res) => {
+  try {
+    await ensureDatabase();
+    await db.prepare('SELECT 1').get();
+    res.json({ status: 'ready', database: 'connected' });
+  } catch (error) {
+    console.error('Backend readiness check failed:', error);
+    res.status(503).json({ status: 'not_ready', database: 'unavailable', hint: 'Check DATABASE_URL and the database schema in Vercel.' });
+  }
+});
+
+// Initialize the shared database once per warm function instance before API
+// routes run. Health remains available when the database is misconfigured.
+app.use('/api', (req, res, next) => {
+  if (req.path === '/health') return next();
+  ensureDatabase().then(() => next()).catch((error) => {
+    console.error('Backend database initialization failed:', error);
+    res.status(503).json({ error: 'Database unavailable. Check DATABASE_URL and the database schema in Vercel.' });
   });
 });
 
-// Unified Route Mounts
 app.use('/api/auth', authRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/teacher', teacherRoutes);
 app.use('/api/student', studentRoutes);
 app.use('/api/notices', noticeRoutes);
 
-// Global error handler
 app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-  console.error('Unhandled error:', err);
+  console.error('Unhandled backend error:', err);
   res.status(err.status || 500).json({ error: err.message || 'Internal server error' });
 });
 
-app.listen(PORT, () => {
-  console.log(`SOS Katol Unified Backend running on http://localhost:${PORT}`);
-});
+// Vercel imports the Express app as a serverless function. Local development
+// still starts the normal long-running HTTP server and initializes the DB.
+if (process.env.VERCEL !== '1') {
+  ensureDatabase()
+    .then(() => app.listen(PORT, () => console.log(`SOS Katol Unified Backend running on http://localhost:${PORT}`)))
+    .catch((error) => {
+      console.error('Backend startup failed:', error);
+      process.exitCode = 1;
+    });
+}
+
+export default app;

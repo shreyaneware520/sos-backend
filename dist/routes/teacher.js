@@ -1,15 +1,11 @@
 import { Router } from 'express';
 import multer from 'multer';
 import path from 'node:path';
-import fs from 'node:fs';
 import { db, logAudit } from '../db/database.js';
+import { photosDir, studentsDir } from '../storage.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 const router = Router();
 router.use(requireAuth, requireRole('teacher'));
-const photosDir = path.resolve(process.cwd(), 'uploads', 'photos');
-const studentPhotosDir = path.resolve(process.cwd(), 'uploads', 'students');
-fs.mkdirSync(photosDir, { recursive: true });
-fs.mkdirSync(studentPhotosDir, { recursive: true });
 const photoStorage = multer.diskStorage({
     destination: (_req, _file, cb) => cb(null, photosDir),
     filename: (_req, file, cb) => {
@@ -18,7 +14,7 @@ const photoStorage = multer.diskStorage({
     }
 });
 const studentPhotoStorage = multer.diskStorage({
-    destination: (_req, _file, cb) => cb(null, studentPhotosDir),
+    destination: (_req, _file, cb) => cb(null, studentsDir),
     filename: (_req, file, cb) => {
         const ext = path.extname(file.originalname) || '.jpg';
         cb(null, `stu-${Date.now()}-${Math.floor(Math.random() * 1000)}${ext}`);
