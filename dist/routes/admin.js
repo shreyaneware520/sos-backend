@@ -18,6 +18,29 @@ const uploadDoc = multer({
     storage: docStorage,
     limits: { fileSize: 5 * 1024 * 1024 }
 });
+const attendancePhotoLinkCache = new Map();
+async function signedAttendancePhoto(path) {
+    const cached = attendancePhotoLinkCache.get(path);
+    if (cached && cached.expiresAt > Date.now())
+        return cached.url;
+    const origin = process.env.SUPABASE_URL;
+    const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    const bucket = process.env.SUPABASE_ATTENDANCE_BUCKET || 'teacher-attendance';
+    if (!origin || !key)
+        throw new Error('Supabase Storage is not configured on the backend.');
+    const objectPath = path.split('/').map(encodeURIComponent).join('/');
+    const response = await fetch(`${origin.replace(/\/$/, '')}/storage/v1/object/sign/${encodeURIComponent(bucket)}/${objectPath}`, {
+        method: 'POST', headers: { apikey: key, Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expiresIn: 86400 })
+    });
+    if (!response.ok)
+        throw new Error('Could not create a secure attendance photo link.');
+    const payload = await response.json();
+    if (!payload.signedURL)
+        throw new Error('Supabase Storage returned no signed photo link.');
+    const url = payload.signedURL.startsWith('http') ? payload.signedURL : `${origin.replace(/\/$/, '')}/storage/v1${payload.signedURL}`;
+    attendancePhotoLinkCache.set(path, { url, expiresAt: Date.now() + 23 * 60 * 60 * 1000 });
+    return url;
+}
 // GET /api/admin/dashboard
 router.get('/dashboard', async (_req, res) => {
     const today = new Date().toISOString().split('T')[0];
@@ -301,6 +324,8 @@ router.get('/attendance/system', async (_req, res) => {
     const today = new Date().toISOString().split('T')[0];
     const teacherLogs = await db.prepare('SELECT * FROM teacher_attendance WHERE date = ? ORDER BY check_in_time DESC').all(today);
     const allTeacherLogs = await db.prepare('SELECT * FROM teacher_attendance ORDER BY date DESC').all();
+    const attendanceEvents = await db.prepare('SELECT e.*, p.name AS teacher_name FROM teacher_attendance_events e JOIN employees p ON p.id = e.employee_id ORDER BY e.captured_at DESC LIMIT 100').all();
+    const geotaggedTeacherAttendance = await Promise.all(attendanceEvents.map(async (event) => ({ ...event, photo_url: await signedAttendancePhoto(event.photo_url) })));
     const studentLogs = await db.prepare('SELECT * FROM student_attendance ORDER BY date DESC, period_number ASC LIMIT 50').all();
     const settingsRows = await db.prepare('SELECT * FROM system_settings').all();
     const settings = {};
@@ -314,6 +339,7 @@ router.get('/attendance/system', async (_req, res) => {
     res.json({
         teacherLogs,
         allTeacherLogs,
+        geotaggedTeacherAttendance,
         studentLogs,
         fraudAlerts: teacherLogs.filter((t) => t.is_flagged_fraud === 1),
         processingSummary: {

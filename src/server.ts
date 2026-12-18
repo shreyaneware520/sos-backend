@@ -16,6 +16,30 @@ const allowedOrigins = (process.env.CORS_ORIGINS || 'http://localhost:3001,http:
   .split(',')
   .map((s) => s.trim());
 
+function isDevelopmentLanOrigin(origin: string | undefined): boolean {
+  const isDevelopment = process.env.NODE_ENV !== 'production' || process.env.npm_lifecycle_event === 'dev';
+  if (!isDevelopment || !origin) return false;
+
+  let hostname: string;
+  try {
+    const parsedOrigin = new URL(origin);
+    if (parsedOrigin.protocol !== 'http:' || parsedOrigin.origin !== origin) return false;
+    hostname = parsedOrigin.hostname;
+  } catch {
+    return false;
+  }
+
+  const octets = hostname.split('.').map(Number);
+  if (octets.length !== 4 || octets.some((octet) => !Number.isInteger(octet) || octet < 0 || octet > 255)) {
+    return false;
+  }
+
+  const [first, second] = octets;
+  return first === 10
+    || (first === 192 && second === 168)
+    || (first === 172 && second >= 16 && second <= 31);
+}
+
 let databaseInitialization: Promise<void> | undefined;
 function ensureDatabase(): Promise<void> {
   if (!databaseInitialization) {
@@ -29,9 +53,7 @@ function ensureDatabase(): Promise<void> {
 
 app.use(cors({
   origin: (origin, callback) => {
-    const developmentLanOrigin = process.env.NODE_ENV !== 'production'
-      && /^http:\/\/(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)\d{1,3}\.\d{1,3}(:\d+)?$/.test(origin || '');
-    if (!origin || allowedOrigins.includes(origin) || origin.startsWith('http://localhost:') || origin.startsWith('http://127.0.0.1:') || developmentLanOrigin) {
+    if (!origin || allowedOrigins.includes(origin) || origin.startsWith('http://localhost:') || origin.startsWith('http://127.0.0.1:') || isDevelopmentLanOrigin(origin)) {
       callback(null, true);
     } else {
       callback(new Error('Not allowed by CORS'));

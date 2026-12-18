@@ -28,6 +28,27 @@ const uploadPhoto = multer({
   storage: photoStorage,
   limits: { fileSize: 10 * 1024 * 1024 }
 });
+const uploadAttendancePhoto = multer({ storage: multer.memoryStorage(), limits: { fileSize: 12 * 1024 * 1024 } });
+const attendancePhotoLinkCache = new Map<string, { url: string; expiresAt: number }>();
+
+async function signedAttendancePhoto(path: string): Promise<string> {
+  const cached = attendancePhotoLinkCache.get(path);
+  if (cached && cached.expiresAt > Date.now()) return cached.url;
+  const origin = process.env.SUPABASE_URL;
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const bucket = process.env.SUPABASE_ATTENDANCE_BUCKET || 'teacher-attendance';
+  if (!origin || !key) throw new Error('Supabase Storage is not configured on the backend.');
+  const encodedPath = path.split('/').map(encodeURIComponent).join('/');
+  const response = await fetch(`${origin.replace(/\/$/, '')}/storage/v1/object/sign/${encodeURIComponent(bucket)}/${encodedPath}`, {
+    method: 'POST', headers: { apikey: key, Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ expiresIn: 86400 })
+  });
+  if (!response.ok) throw new Error('Could not create a secure attendance photo link.');
+  const payload = await response.json() as { signedURL?: string };
+  if (!payload.signedURL) throw new Error('Supabase Storage returned no signed photo link.');
+  const url = payload.signedURL.startsWith('http') ? payload.signedURL : `${origin.replace(/\/$/, '')}/storage/v1${payload.signedURL}`;
+  attendancePhotoLinkCache.set(path, { url, expiresAt: Date.now() + 23 * 60 * 60 * 1000 });
+  return url;
+}
 
 const uploadStudentPhoto = multer({
   storage: studentPhotoStorage,
@@ -114,7 +135,7 @@ router.get('/dashboard', async (req: AuthenticatedRequest, res: Response) => {
     return;
   }
 
-  const today = new Date().toISOString().split('T')[0];
+  const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
   const dayMap = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   const rawDay = dayMap[new Date().getDay()];
   const day = rawDay === 'Sun' ? 'Mon' : rawDay;
@@ -153,6 +174,8 @@ router.get('/dashboard', async (req: AuthenticatedRequest, res: Response) => {
   const pendingLeaves = (await db
     .prepare("SELECT COUNT(*) as cnt FROM leave_applications WHERE employee_id = ? AND status = 'Pending'")
     .get(emp.id) as { cnt: number }).cnt;
+  const attendanceEvents = await db.prepare('SELECT * FROM teacher_attendance_events WHERE employee_id = ? ORDER BY captured_at DESC LIMIT 10').all(emp.id) as any[];
+  const geotaggedAttendance = await Promise.all(attendanceEvents.map(async (event) => ({ ...event, photo_url: await signedAttendancePhoto(event.photo_url) })));
 
   res.json({
     teacher: {
@@ -170,6 +193,7 @@ router.get('/dashboard', async (req: AuthenticatedRequest, res: Response) => {
       pendingLeaves
     },
     todayDay: day,
+    geotaggedAttendance,
     timetable,
     notices
   });
@@ -742,57 +766,92 @@ router.get('/self-service/status', async (req: AuthenticatedRequest, res: Respon
     res.status(404).json({ error: 'Teacher not found.' });
     return;
   }
-  const today = new Date().toISOString().split('T')[0];
+  const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
   const record = await db
     .prepare('SELECT * FROM teacher_attendance WHERE employee_id = ? AND date = ?')
     .get(emp.id, today);
-  res.json({ record: record || null });
+  const events = await db.prepare('SELECT * FROM teacher_attendance_events WHERE employee_id = ? ORDER BY captured_at DESC LIMIT 60').all(emp.id) as any[];
+  const signedEvents = await Promise.all(events.map(async (event) => ({ ...event, photo_url: await signedAttendancePhoto(event.photo_url) })));
+  res.json({ record: record || null, events: signedEvents });
+});
+
+router.post('/self-service/geotagged', uploadAttendancePhoto.single('photo'), async (req: AuthenticatedRequest, res: Response) => {
+  const emp = await getEmployee(req);
+  if (!emp) { res.status(404).json({ error: 'Teacher not found.' }); return; }
+  const { attendanceType, latitude: rawLat, longitude: rawLng, address, capturedAt, photoMetadata } = req.body as Record<string, string>;
+  const latitude = Number(rawLat), longitude = Number(rawLng), captured = new Date(capturedAt);
+  if (!['Check-In', 'Check-Out'].includes(attendanceType)) { res.status(400).json({ error: 'Attendance type must be Check-In or Check-Out.' }); return; }
+  if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90 || !Number.isFinite(longitude) || longitude < -180 || longitude > 180) { res.status(400).json({ error: 'A valid device GPS position is required.' }); return; }
+  if (!address?.trim() || !capturedAt || Number.isNaN(captured.getTime())) { res.status(400).json({ error: 'Location address and capture timestamp are required.' }); return; }
+  if (!req.file || !req.file.mimetype.startsWith('image/')) { res.status(400).json({ error: 'A captured, geotagged photograph is required.' }); return; }
+  const supabaseUrl = process.env.SUPABASE_URL;
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!supabaseUrl || !serviceKey) { res.status(503).json({ error: 'Supabase Storage is not configured on the backend.' }); return; }
+
+  const id = `tae-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+  const bucket = process.env.SUPABASE_ATTENDANCE_BUCKET || 'teacher-attendance';
+  const ext = req.file.mimetype === 'image/png' ? 'png' : 'jpg';
+  const objectPath = `${emp.id}/${captured.toISOString().slice(0, 10)}/${id}.${ext}`;
+  const storageHeaders = { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` };
+  const base = `${supabaseUrl.replace(/\/$/, '')}/storage/v1`;
+  const bucketCheck = await fetch(`${base}/bucket/${encodeURIComponent(bucket)}`, { headers: storageHeaders });
+  if (bucketCheck.status === 404) {
+    const create = await fetch(`${base}/bucket`, { method: 'POST', headers: { ...storageHeaders, 'Content-Type': 'application/json' }, body: JSON.stringify({ id: bucket, name: bucket, public: false, file_size_limit: 12582912, allowed_mime_types: ['image/jpeg', 'image/png'] }) });
+    if (!create.ok && create.status !== 409) { res.status(502).json({ error: 'Could not prepare Supabase attendance photo storage.' }); return; }
+  } else if (!bucketCheck.ok) { res.status(502).json({ error: 'Supabase Storage is unavailable.' }); return; }
+  else {
+    const bucketInfo = await bucketCheck.json() as { public?: boolean };
+    if (bucketInfo.public) {
+      const secure = await fetch(`${base}/bucket/${encodeURIComponent(bucket)}`, { method: 'PUT', headers: { ...storageHeaders, 'Content-Type': 'application/json' }, body: JSON.stringify({ public: false }) });
+      if (!secure.ok) { res.status(502).json({ error: 'Attendance photo storage must be private. Update the Supabase bucket permissions and retry.' }); return; }
+    }
+  }
+
+  const stored = await fetch(`${base}/object/${encodeURIComponent(bucket)}/${objectPath.split('/').map(encodeURIComponent).join('/')}`, {
+    method: 'POST', headers: { ...storageHeaders, 'Content-Type': req.file.mimetype, 'x-upsert': 'false' }, body: new Blob([new Uint8Array(req.file.buffer)])
+  });
+  if (!stored.ok) { res.status(502).json({ error: 'Photo upload to Supabase Storage failed. Retry with the same captured photo.' }); return; }
+  const photoUrl = objectPath;
+  const previewUrl = await signedAttendancePhoto(photoUrl);
+
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    const events = await client.query('SELECT attendance_type FROM teacher_attendance_events WHERE employee_id = $1 AND (captured_at AT TIME ZONE \'Asia/Kolkata\')::date = ($2::timestamptz AT TIME ZONE \'Asia/Kolkata\')::date FOR UPDATE', [emp.id, captured.toISOString()]);
+    const hasIn = events.rows.some((row: any) => row.attendance_type === 'Check-In');
+    const hasOut = events.rows.some((row: any) => row.attendance_type === 'Check-Out');
+    if ((attendanceType === 'Check-In' && hasIn) || (attendanceType === 'Check-Out' && (!hasIn || hasOut))) {
+      await client.query('ROLLBACK');
+      res.status(409).json({ error: attendanceType === 'Check-In' ? 'Check-In has already been submitted today.' : hasOut ? 'Check-Out has already been submitted today.' : 'Check in before submitting Check-Out.' });
+      return;
+    }
+    const addressValue = address.trim().slice(0, 1000);
+    await client.query(`INSERT INTO teacher_attendance_events (id, employee_id, user_id, attendance_type, photo_url, latitude, longitude, address, photo_metadata, captured_at, attendance_status)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,'Present')`, [id, emp.id, req.user!.userId, attendanceType, photoUrl, latitude, longitude, addressValue, (() => { try { const parsed = JSON.parse(photoMetadata || '{}'); return JSON.stringify(parsed && typeof parsed === 'object' ? parsed : {}); } catch { return '{}'; } })(), captured.toISOString()]);
+    const day = captured.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    const time = captured.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' });
+    const photoColumn = attendanceType === 'Check-In' ? 'check_in_photo_url' : 'check_out_photo_url';
+    const capturedColumn = attendanceType === 'Check-In' ? 'check_in_captured_at' : 'check_out_captured_at';
+    const timeColumn = attendanceType === 'Check-In' ? 'check_in_time' : 'check_out_time';
+    if (attendanceType === 'Check-In') {
+      await client.query(`INSERT INTO teacher_attendance (id, employee_id, employee_name, date, check_in_time, status, method, latitude, longitude, location_details, selfie_url, ${photoColumn}, ${capturedColumn}, submitted_at)
+        VALUES ($1,$2,$3,$4,$5,'Present','Geotagged Camera',$6,$7,$8,$9,$9,$10,NOW()) ON CONFLICT(employee_id,date) DO UPDATE SET check_in_time=EXCLUDED.check_in_time,status='Present',method='Geotagged Camera',latitude=EXCLUDED.latitude,longitude=EXCLUDED.longitude,location_details=EXCLUDED.location_details,selfie_url=EXCLUDED.selfie_url,${photoColumn}=EXCLUDED.${photoColumn},${capturedColumn}=EXCLUDED.${capturedColumn},submitted_at=NOW()`, [`ta-${emp.id}-${day}`, emp.id, emp.name, day, time, latitude, longitude, addressValue, photoUrl, captured.toISOString()]);
+    } else {
+      await client.query(`UPDATE teacher_attendance SET ${timeColumn}=$1,latitude=$2,longitude=$3,location_details=$4,${photoColumn}=$5,${capturedColumn}=$6,submitted_at=NOW() WHERE employee_id=$7 AND date=$8`, [time, latitude, longitude, addressValue, photoUrl, captured.toISOString(), emp.id, day]);
+    }
+    await client.query('COMMIT');
+    try { await logAudit(req.user!.userId, 'teacher', 'SUBMIT_GEOTAGGED_ATTENDANCE', 'teacher_attendance_events', id, `${attendanceType} at ${latitude}, ${longitude}`); }
+    catch (auditError) { console.error('Attendance saved, but audit logging failed:', auditError); }
+    res.status(201).json({ event: { id, attendance_type: attendanceType, photo_url: previewUrl, latitude, longitude, address: addressValue, captured_at: captured.toISOString(), submitted_at: new Date().toISOString(), attendance_status: 'Present' } });
+  } catch (error: any) {
+    await client.query('ROLLBACK');
+    if (error?.code === '23505') { res.status(409).json({ error: 'This attendance type has already been submitted today.' }); return; }
+    throw error;
+  } finally { client.release(); }
 });
 
 router.post('/self-service/check-in', async (req: AuthenticatedRequest, res: Response) => {
-  const emp = await getEmployee(req);
-  if (!emp) {
-    res.status(404).json({ error: 'Teacher not found.' });
-    return;
-  }
-  const { action, latitude, longitude, locationDetails } = req.body as {
-    action: 'check_in' | 'check_out';
-    latitude?: number;
-    longitude?: number;
-    locationDetails?: string;
-  };
-
-  const today = new Date().toISOString().split('T')[0];
-  const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  const existing = await db
-    .prepare('SELECT * FROM teacher_attendance WHERE employee_id = ? AND date = ?')
-    .get(emp.id, today) as any;
-
-  if (action === 'check_in') {
-    if (existing) {
-      await db.prepare(`
-        UPDATE teacher_attendance SET check_in_time = ?, status = 'Present', method = 'Selfie+Location', latitude = ?, longitude = ?, location_details = ?
-        WHERE id = ?
-      `).run(nowTime, latitude ?? 21.2724, longitude ?? 78.5871, locationDetails || 'SOS Katol Campus', existing.id);
-    } else {
-      await db.prepare(`
-        INSERT INTO teacher_attendance (id, employee_id, employee_name, date, check_in_time, status, method, latitude, longitude, location_details)
-        VALUES (?, ?, ?, ?, ?, 'Present', 'Selfie+Location', ?, ?, ?)
-      `).run(`ta-${Date.now()}`, emp.id, emp.name, today, nowTime, latitude ?? 21.2724, longitude ?? 78.5871, locationDetails || 'SOS Katol Campus');
-    }
-  } else {
-    if (existing) {
-      await db.prepare('UPDATE teacher_attendance SET check_out_time = ? WHERE id = ?').run(nowTime, existing.id);
-    } else {
-      await db.prepare(`
-        INSERT INTO teacher_attendance (id, employee_id, employee_name, date, check_out_time, status, method, latitude, longitude, location_details)
-        VALUES (?, ?, ?, ?, ?, 'Present', 'Selfie+Location', ?, ?, ?)
-      `).run(`ta-${Date.now()}`, emp.id, emp.name, today, nowTime, latitude ?? 21.2724, longitude ?? 78.5871, locationDetails || 'SOS Katol Campus');
-    }
-  }
-
-  const updated = await db.prepare('SELECT * FROM teacher_attendance WHERE employee_id = ? AND date = ?').get(emp.id, today);
-  res.json({ record: updated });
+  res.status(410).json({ error: 'This legacy endpoint has been retired. Submit attendance through the live geotagged camera flow.' });
 });
 
 // Leave Applications

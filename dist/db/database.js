@@ -85,6 +85,31 @@ export async function initDatabase() {
     ALTER TABLE uploaded_photos ADD COLUMN IF NOT EXISTS class_name TEXT;
     ALTER TABLE uploaded_photos ADD COLUMN IF NOT EXISTS section TEXT;
     ALTER TABLE uploaded_photos ADD COLUMN IF NOT EXISTS attendance_id TEXT;
+    ALTER TABLE teacher_attendance ADD COLUMN IF NOT EXISTS check_in_photo_url TEXT;
+    ALTER TABLE teacher_attendance ADD COLUMN IF NOT EXISTS check_out_photo_url TEXT;
+    ALTER TABLE teacher_attendance ADD COLUMN IF NOT EXISTS check_in_captured_at TIMESTAMPTZ;
+    ALTER TABLE teacher_attendance ADD COLUMN IF NOT EXISTS check_out_captured_at TIMESTAMPTZ;
+    ALTER TABLE teacher_attendance ADD COLUMN IF NOT EXISTS submitted_at TIMESTAMPTZ;
+    ALTER TABLE teacher_attendance ENABLE ROW LEVEL SECURITY;
+    CREATE TABLE IF NOT EXISTS teacher_attendance_events (
+      id TEXT PRIMARY KEY,
+      employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      attendance_type TEXT NOT NULL CHECK (attendance_type IN ('Check-In', 'Check-Out')),
+      photo_url TEXT NOT NULL,
+      latitude DOUBLE PRECISION NOT NULL CHECK (latitude >= -90 AND latitude <= 90),
+      longitude DOUBLE PRECISION NOT NULL CHECK (longitude >= -180 AND longitude <= 180),
+      address TEXT NOT NULL,
+      photo_metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+      captured_at TIMESTAMPTZ NOT NULL,
+      submitted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      attendance_status TEXT NOT NULL DEFAULT 'Present' CHECK (attendance_status IN ('Present', 'Absent', 'Half Day')),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_teacher_attendance_events_teacher ON teacher_attendance_events(employee_id, captured_at DESC);
+    ALTER TABLE teacher_attendance_events ADD COLUMN IF NOT EXISTS photo_metadata JSONB NOT NULL DEFAULT '{}'::jsonb;
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_teacher_attendance_event_day ON teacher_attendance_events(employee_id, attendance_type, ((captured_at AT TIME ZONE 'Asia/Kolkata')::date));
+    ALTER TABLE teacher_attendance_events ENABLE ROW LEVEL SECURITY;
     ALTER TABLE student_attendance ADD COLUMN IF NOT EXISTS recognition_method TEXT NOT NULL DEFAULT 'Manual';
     ALTER TABLE student_attendance ADD COLUMN IF NOT EXISTS confirmation_status TEXT NOT NULL DEFAULT 'Confirmed';
     ALTER TABLE student_attendance ADD COLUMN IF NOT EXISTS confidence_score NUMERIC(5, 2);
