@@ -1,24 +1,17 @@
 import { Router, Response } from 'express';
-import { randomBytes } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import multer from 'multer';
 import { db, logAudit } from '../db/database.js';
-import { docsDir } from '../storage.js';
+import { removeFiles, saveFile, withFileLinks } from '../storage.js';
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
+import { findSchoolClass, listSchoolClasses } from '../school-classes.js';
 
 const router = Router();
 router.use(requireAuth, requireRole('admin'));
 
-const docStorage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, docsDir),
-  filename: (_req, file, cb) => {
-    const safeName = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
-    cb(null, `doc-${Date.now()}-${safeName}`);
-  }
-});
-
 const uploadDoc = multer({
-  storage: docStorage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024 }
 });
 const attendancePhotoLinkCache = new Map<string, { url: string; expiresAt: number }>();
@@ -42,9 +35,35 @@ async function signedAttendancePhoto(path: string): Promise<string> {
   return url;
 }
 
+// School calendar day (IST), the same day the teacher routes save attendance under.
+export const schoolToday = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+
+const addDays = (date: string, days: number) =>
+  new Date(Date.parse(date) + days * 86400000).toISOString().slice(0, 10);
+
+/** The next school date, today included, that falls on a weekday such as 'Mon'. */
+function nextDateFor(day: string): string {
+  const today = schoolToday();
+  const wanted = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(day);
+  return addDays(today, (wanted - new Date(today).getUTCDay() + 7) % 7);
+}
+
+/** First and last date of a report range. Weeks start on Monday. */
+function reportDates(range?: string): [string, string] {
+  const today = schoolToday();
+  const monthStart = `${today.slice(0, 8)}01`;
+  if (range === 'today') return [today, today];
+  if (range === 'this_week') return [addDays(today, -((new Date(today).getUTCDay() + 6) % 7)), today];
+  if (range === 'last_month') {
+    const end = addDays(monthStart, -1);
+    return [`${end.slice(0, 8)}01`, end];
+  }
+  return [monthStart, today];
+}
+
 // GET /api/admin/dashboard
 router.get('/dashboard', async (_req: AuthenticatedRequest, res: Response) => {
-  const today = new Date().toISOString().split('T')[0];
+  const today = schoolToday();
 
   const employees = await db.prepare('SELECT * FROM employees').all() as any[];
   const students = await db.prepare('SELECT * FROM students').all() as any[];
@@ -56,18 +75,18 @@ router.get('/dashboard', async (_req: AuthenticatedRequest, res: Response) => {
 
   const totalStaff = employees.length;
   const staffAbsentToday = teacherAtt.filter(t => t.status === 'Absent').length;
-  const staffPresentToday = Math.max(0, totalStaff - staffAbsentToday);
+  const staffPresentToday = teacherAtt.length - staffAbsentToday;
 
   const totalStudents = students.length;
   const uniqueAbsentStudents = new Set(studentAtt.filter(s => s.status === 'Absent').map(s => s.student_id)).size;
-  const studentsPresentToday = Math.max(0, totalStudents - uniqueAbsentStudents);
+  const studentsPresentToday = new Set(studentAtt.map(s => s.student_id)).size - uniqueAbsentStudents;
 
   const classOverview = await Promise.all(classes.map(async (cls) => {
     const clsStudents = students.filter(s => s.class_name === cls.name);
     const clsSections = (await db.prepare('SELECT name FROM sections WHERE class_id = ?').all(cls.id)).map((s: any) => s.name);
     const clsAtt = studentAtt.filter(a => a.class_name === cls.name);
     const clsPresent = clsAtt.filter(a => a.status === 'Present').length;
-    const rate = clsAtt.length > 0 ? Number(((clsPresent / clsAtt.length) * 100).toFixed(1)) : 94.5;
+    const rate = clsAtt.length > 0 ? Number(((clsPresent / clsAtt.length) * 100).toFixed(1)) : null;
 
     return {
       ...cls,
@@ -110,7 +129,7 @@ router.get('/employees', async (req: AuthenticatedRequest, res: Response) => {
 
   const employeeRows = await db.prepare(sql).all(...params);
   const employees = await Promise.all(employeeRows.map(async (e: any) => {
-    const docs = await db.prepare('SELECT * FROM employee_documents WHERE employee_id = ? ORDER BY uploaded_at DESC').all(e.id);
+    const docs = await withFileLinks(await db.prepare('SELECT * FROM employee_documents WHERE employee_id = ? ORDER BY uploaded_at DESC').all(e.id), 'file_url');
     return {
       ...e,
       assignedSections: JSON.parse(e.assigned_sections || '[]'),
@@ -134,7 +153,9 @@ router.post('/employees', async (req: AuthenticatedRequest, res: Response) => {
     email,
     joiningDate,
     status,
-    qualification
+    qualification,
+    password,
+    confirmPassword
   } = req.body as any;
 
   if (!name?.trim() || !employeeId?.trim() || !phone?.trim()) {
@@ -143,73 +164,106 @@ router.post('/employees', async (req: AuthenticatedRequest, res: Response) => {
   }
 
   const normalizedEmpId = employeeId.trim().toUpperCase();
+  const departmentOptions = ['Teaching', 'Admin', 'Support'];
+  const dept = departmentOptions.includes(department) ? department : null;
+  if (!dept) { res.status(400).json({ error: 'Choose a valid department.' }); return; }
+  const empEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  if (dept === 'Teaching') {
+    if (!/^\S+@\S+\.\S+$/.test(empEmail)) { res.status(400).json({ error: 'A valid teacher email is required for the login.' }); return; }
+    if (typeof password !== 'string' || password.length < 10) { res.status(400).json({ error: 'Teacher passwords must be at least 10 characters.' }); return; }
+    if (password !== confirmPassword) { res.status(400).json({ error: 'The teacher passwords do not match.' }); return; }
+  }
+
   const duplicate = await db.prepare('SELECT id FROM employees WHERE upper(employee_id) = ?').get(normalizedEmpId);
   if (duplicate) {
     res.status(409).json({ error: `Employee ID "${normalizedEmpId}" already exists. Duplicate Employee IDs are not allowed.` });
     return;
   }
 
-  const empEmail = email?.trim() || `${name.toLowerCase().replace(/[^a-z0-9]/g, '')}@sos.edu.in`;
-  const id = `emp-${Date.now()}`;
-  const dept = department && ['Teaching', 'Admin', 'Support'].includes(department) ? department : 'Teaching';
+  const finalEmail = empEmail || `${name.toLowerCase().replace(/[^a-z0-9]/g, '')}@sos.edu.in`;
+  const id = `emp-${randomUUID()}`;
   const subjectArray = Array.isArray(subjects)
     ? subjects
     : typeof subjects === 'string' && subjects.trim()
-      ? subjects.split(',').map((s: string) => s.trim())
+      ? subjects.split(',').map((s: string) => s.trim()).filter(Boolean)
       : [];
 
-  let userId: string | null = null;
-  if (dept === 'Teaching') {
-    const existingUser = await db.prepare('SELECT id FROM users WHERE lower(email) = ?').get(empEmail.toLowerCase());
-    if (!existingUser) {
-      userId = `usr-${Date.now()}`;
-      const hash = bcrypt.hashSync(randomBytes(32).toString('hex'), 10);
-      await db.prepare('INSERT INTO users (id, email, password_hash, role) VALUES (?, ?, ?, ?)').run(userId, empEmail, hash, 'teacher');
-      await db.prepare('INSERT INTO profiles (user_id, full_name, phone, designation) VALUES (?, ?, ?, ?)').run(
-        userId, name.trim(), phone.trim(), roleTitle?.trim() || 'Faculty Teacher'
-      );
-    }
+  let className = '';
+  let section = '';
+  let assignedClassStorageName = '';
+  if (assignedClass?.trim()) {
+    const match = assignedClass.trim().match(/^(.*?)\s*-\s*([^-]+)$/);
+    if (!match) { res.status(400).json({ error: 'Choose a valid class and section.' }); return; }
+    [, className, section] = match;
+    const storedClass = await findSchoolClass(className.trim());
+    const validSection = storedClass && await db.prepare('SELECT id FROM sections WHERE class_id = ? AND lower(name) = lower(?)')
+      .get(storedClass.id, section.trim());
+    if (!validSection) { res.status(400).json({ error: `${className.trim()} Section ${section.trim()} does not exist.` }); return; }
+    assignedClassStorageName = storedClass.name;
   }
 
-  await db.prepare(`
-    INSERT INTO employees (
-      id, user_id, employee_id, name, email, phone, department, role_title,
-      qualification, assigned_class, assigned_sections, subjects, joining_date, status
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    id,
-    userId,
-    normalizedEmpId,
-    name.trim(),
-    empEmail,
-    phone.trim(),
-    dept,
-    roleTitle?.trim() || (subjectArray[0] ? `${subjectArray[0]} Teacher` : 'Subject Teacher'),
-    qualification?.trim() || 'M.Sc., B.Ed.',
-    assignedClass?.trim() || '',
-    JSON.stringify(['A', 'B']),
-    JSON.stringify(subjectArray),
-    joiningDate || new Date().toISOString().split('T')[0],
-    status === 'On Leave' ? 'On Leave' : 'Active'
-  );
+  const client = await db.connect();
+  let userId: string | null = null;
+  let transactionOpen = false;
+  try {
+    await client.query('BEGIN');
+    transactionOpen = true;
+    const duplicateEmail = await db.prepare(`
+      SELECT id FROM users WHERE lower(email) = ?
+      UNION ALL SELECT id FROM employees WHERE lower(email) = ?
+      LIMIT 1
+    `, client).get(finalEmail.toLowerCase(), finalEmail.toLowerCase());
+    if (dept === 'Teaching' && duplicateEmail) {
+      await client.query('ROLLBACK');
+      transactionOpen = false;
+      res.status(409).json({ error: `An account already uses ${finalEmail}. Use a unique teacher email.` });
+      return;
+    }
 
-  // If assignedClass + subject provided, also register teacher allocation when non-conflicting
-  if (assignedClass && subjectArray.length > 0) {
-    const parts = assignedClass.replace('Class ', '').split(/[-\s]+/);
-    const cName = parts[0] ? `Class ${parts[0]}` : assignedClass;
-    const sec = parts[1] || 'A';
-    try {
+    if (dept === 'Teaching') {
+      userId = `usr-${randomUUID()}`;
+      const passwordHash = await bcrypt.hash(password, 10);
+      await db.prepare('INSERT INTO users (id, email, password_hash, role) VALUES (?, ?, ?, ?)', client)
+        .run(userId, finalEmail, passwordHash, 'teacher');
+      await db.prepare('INSERT INTO profiles (user_id, full_name, phone, designation) VALUES (?, ?, ?, ?)', client)
+        .run(userId, name.trim(), phone.trim(), roleTitle?.trim() || `${subjectArray[0] || 'Subject'} Teacher`);
+    }
+
+    await db.prepare(`
+      INSERT INTO employees (
+        id, user_id, employee_id, name, email, phone, department, role_title,
+        qualification, assigned_class, assigned_sections, subjects, joining_date, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, client).run(
+      id, userId, normalizedEmpId, name.trim(), finalEmail, phone.trim(), dept,
+      roleTitle?.trim() || (subjectArray[0] ? `${subjectArray[0]} Teacher` : 'Subject Teacher'),
+      qualification?.trim() || null, assignedClass?.trim() || '', JSON.stringify([]),
+      JSON.stringify(subjectArray), joiningDate || new Date().toISOString().split('T')[0],
+      status === 'On Leave' ? 'On Leave' : 'Active'
+    );
+
+    if (dept === 'Teaching' && assignedClass?.trim() && subjectArray.length) {
       await db.prepare(`
         INSERT INTO teacher_allocations (id, teacher_id, teacher_name, class_name, section, subject_name)
         VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT (class_name, section, subject_name) DO NOTHING
-      `).run(`alloc-${Date.now()}`, id, name.trim(), cName, sec, subjectArray[0]);
-    } catch {
-      // Non-fatal if allocation slot already exists
+      `, client).run(`alloc-${randomUUID()}`, id, name.trim(), assignedClassStorageName, section.trim(), subjectArray[0]);
     }
+    await client.query('COMMIT');
+    transactionOpen = false;
+  } catch (error: any) {
+    if (transactionOpen) await client.query('ROLLBACK');
+    if (error?.code === '23505') {
+      res.status(409).json({ error: 'The Employee ID or teacher email is already in use.' });
+      return;
+    }
+    throw error;
+  } finally {
+    client.release();
   }
 
-  await logAudit(req.user!.userId, 'admin', 'CREATE_EMPLOYEE', 'employees', id, `Added ${name} (${normalizedEmpId})`);
+  try { await logAudit(req.user!.userId, 'admin', 'CREATE_EMPLOYEE', 'employees', id, `Added ${name} (${normalizedEmpId})`); }
+  catch (error) { console.error('Teacher created, but audit logging failed:', error); }
   const created = await db.prepare('SELECT * FROM employees WHERE id = ?').get(id) as any;
   res.status(201).json({
     employee: {
@@ -254,9 +308,18 @@ router.put('/employees/:id', async (req: AuthenticatedRequest, res: Response) =>
     id
   );
 
+  const newName = name?.trim();
+  if (newName && newName !== existing.name) {
+    // These tables keep their own copy of the name.
+    await db.prepare('UPDATE teacher_allocations SET teacher_name = ? WHERE teacher_id = ?').run(newName, id);
+    await db.prepare('UPDATE timetables SET teacher_name = ? WHERE teacher_id = ?').run(newName, id);
+    await db.prepare('UPDATE timetables SET substitute_teacher_name = ? WHERE substitute_teacher_id = ?').run(newName, id);
+    await db.prepare('UPDATE profiles SET full_name = ? WHERE user_id = ?').run(newName, existing.user_id);
+  }
+
   await logAudit(req.user!.userId, 'admin', 'UPDATE_EMPLOYEE', 'employees', id, `Updated ${name || existing.name}`);
   const updated = await db.prepare('SELECT * FROM employees WHERE id = ?').get(id) as any;
-  const docs = await db.prepare('SELECT * FROM employee_documents WHERE employee_id = ?').all(id);
+  const docs = await withFileLinks(await db.prepare('SELECT * FROM employee_documents WHERE employee_id = ?').all(id), 'file_url');
   res.json({
     employee: {
       ...updated,
@@ -269,7 +332,11 @@ router.put('/employees/:id', async (req: AuthenticatedRequest, res: Response) =>
 
 router.delete('/employees/:id', async (req: AuthenticatedRequest, res: Response) => {
   const id = String(req.params.id);
+  const docs = await db.prepare('SELECT file_url FROM employee_documents WHERE employee_id = ?').all(id);
+  // A removed teacher must no longer be able to sign in.
+  await db.prepare("UPDATE users SET is_active = 0 WHERE role = 'teacher' AND id = (SELECT user_id FROM employees WHERE id = ?)").run(id);
   await db.prepare('DELETE FROM employees WHERE id = ?').run(id);
+  await removeFiles(docs.map((doc) => doc.file_url));
   await logAudit(req.user!.userId, 'admin', 'DELETE_EMPLOYEE', 'employees', id, `Removed employee ${id}`);
   res.json({ success: true });
 });
@@ -282,25 +349,30 @@ router.post('/employees/:id/documents', uploadDoc.single('document'), async (req
     res.status(404).json({ error: 'Employee not found.' });
     return;
   }
+  if (!req.file) {
+    res.status(400).json({ error: 'Choose a document to upload.' });
+    return;
+  }
 
   const docType = (req.body.docType as string) || 'ID Proof';
-  const fileName = req.file?.originalname || req.body.fileName || 'Document.pdf';
-  const fileUrl = req.file ? `/uploads/docs/${req.file.filename}` : '/uploads/docs/sample.pdf';
+  const fileName = req.file.originalname;
   const docId = `doc-${Date.now()}`;
+  const fileUrl = await saveFile(`docs/${id}/${docId}-${fileName.replace(/[^a-zA-Z0-9._-]/g, '_')}`, req.file.buffer, req.file.mimetype);
   const uploadedAt = new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
 
   await db.prepare(`
     INSERT INTO employee_documents (id, employee_id, doc_type, file_name, file_url, mime_type, size_bytes, verified, uploaded_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
-  `).run(docId, id, docType, fileName, fileUrl, req.file?.mimetype || 'application/pdf', req.file?.size || 0, uploadedAt);
+  `).run(docId, id, docType, fileName, fileUrl, req.file.mimetype, req.file.size, uploadedAt);
 
   await logAudit(req.user!.userId, 'admin', 'UPLOAD_EMPLOYEE_DOC', 'employee_documents', docId, `${docType}: ${fileName}`);
-  const doc = await db.prepare('SELECT * FROM employee_documents WHERE id = ?').get(docId);
+  const [doc] = await withFileLinks(await db.prepare('SELECT * FROM employee_documents WHERE id = ?').all(docId), 'file_url');
   res.status(201).json({ document: doc });
 });
 
 router.delete('/employees/:id/documents/:docId', async (req: AuthenticatedRequest, res: Response) => {
-  await db.prepare('DELETE FROM employee_documents WHERE id = ? AND employee_id = ?').run(String(req.params.docId), String(req.params.id));
+  const removed = await db.prepare('DELETE FROM employee_documents WHERE id = ? AND employee_id = ? RETURNING file_url').all(String(req.params.docId), String(req.params.id));
+  await removeFiles(removed.map((doc) => doc.file_url));
   res.json({ success: true });
 });
 
@@ -322,7 +394,7 @@ router.get('/students', async (req: AuthenticatedRequest, res: Response) => {
     const q = `%${search.trim().toLowerCase()}%`;
     params.push(q, q, q);
   }
-  sql += ' ORDER BY class_name, section, CAST(roll_no AS INTEGER) ASC, roll_no ASC';
+  sql += " ORDER BY class_name, section, CAST(NULLIF(regexp_replace(roll_no, '[^0-9]', '', 'g'), '') AS INTEGER) ASC NULLS LAST, roll_no ASC";
 
   const students = await db.prepare(sql).all(...params);
   res.json({ students });
@@ -335,11 +407,26 @@ router.post('/students', async (req: AuthenticatedRequest, res: Response) => {
     return;
   }
 
-  const sec = section?.trim() || 'A';
+  const sec = typeof section === 'string' ? section.trim() : '';
+  if (!sec) {
+    res.status(400).json({ error: 'Choose a section for the student.' });
+    return;
+  }
+  if (!['Male', 'Female', 'Other'].includes(gender)) {
+    res.status(400).json({ error: 'Choose a valid student gender.' });
+    return;
+  }
   const rNo = rollNo.toString().trim();
+  const storedClass = await findSchoolClass(className.trim());
+  const validSection = storedClass && await db.prepare('SELECT id FROM sections WHERE class_id = ? AND lower(name) = lower(?)')
+    .get(storedClass.id, sec);
+  if (!validSection) {
+    res.status(400).json({ error: `Section ${sec} does not exist in ${className.trim()}.` });
+    return;
+  }
   const duplicate = await db
     .prepare('SELECT id FROM students WHERE lower(class_name) = ? AND lower(section) = ? AND roll_no = ?')
-    .get(className.trim().toLowerCase(), sec.toLowerCase(), rNo);
+    .get(storedClass.name.toLowerCase(), sec.toLowerCase(), rNo);
 
   if (duplicate) {
     res.status(409).json({
@@ -354,7 +441,7 @@ router.post('/students', async (req: AuthenticatedRequest, res: Response) => {
   await db.prepare(`
     INSERT INTO students (id, admission_no, roll_no, name, gender, class_name, section, parent_name, contact_number, status)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Active')
-  `).run(id, admissionNo, rNo, name.trim(), gender || 'Male', className.trim(), sec, parentName?.trim() || 'Guardian', phone.trim());
+  `).run(id, admissionNo, rNo, name.trim(), gender, storedClass.name, sec, parentName?.trim() || null, phone.trim());
 
   await logAudit(req.user!.userId, 'admin', 'CREATE_STUDENT', 'students', id, `Enrolled ${name} (${className}-${sec}, Roll ${rNo})`);
   const created = await db.prepare('SELECT * FROM students WHERE id = ?').get(id);
@@ -362,17 +449,14 @@ router.post('/students', async (req: AuthenticatedRequest, res: Response) => {
 });
 
 router.delete('/students/:id', async (req: AuthenticatedRequest, res: Response) => {
-  await db.prepare('DELETE FROM students WHERE id = ?').run(String(req.params.id));
+  const removed = await db.prepare('DELETE FROM students WHERE id = ? RETURNING profile_photo_url').all(String(req.params.id));
+  await removeFiles(removed.map((student) => student.profile_photo_url));
   res.json({ success: true });
 });
 
 // ==================== CLASSES, SUBJECTS & ALLOCATIONS ====================
 router.get('/classes', async (_req: AuthenticatedRequest, res: Response) => {
-  const classRows = await db.prepare('SELECT * FROM classes').all();
-  const classes = await Promise.all(classRows.map(async (c: any) => ({
-    ...c,
-    sections: (await db.prepare('SELECT name FROM sections WHERE class_id = ?').all(c.id)).map((s: any) => s.name)
-  })));
+  const classes = await listSchoolClasses();
   const subjects = await db.prepare('SELECT * FROM subjects').all();
   const allocations = await db.prepare('SELECT * FROM teacher_allocations').all();
   res.json({ classes, subjects, allocations });
@@ -386,29 +470,58 @@ router.post('/allocations', async (req: AuthenticatedRequest, res: Response) => 
     return;
   }
 
+  const storedClass = await findSchoolClass(className);
+  if (!storedClass) { res.status(400).json({ error: 'Choose a class from Nursery through Class 10.' }); return; }
+  const validSection = await db.prepare('SELECT id FROM sections WHERE class_id = ? AND lower(name) = lower(?)')
+    .get(storedClass.id, section);
+  if (!validSection) { res.status(400).json({ error: `Section ${section} does not exist in ${className}.` }); return; }
+
   const id = `alloc-${Date.now()}`;
   await db.prepare(`
     INSERT INTO teacher_allocations (id, teacher_id, teacher_name, class_name, section, subject_name)
     VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT(class_name, section, subject_name) DO UPDATE SET teacher_id = excluded.teacher_id, teacher_name = excluded.teacher_name
-  `).run(id, emp.id, emp.name, className, section, subjectName);
+  `).run(id, emp.id, emp.name, storedClass.name, section, subjectName);
 
   // Sync timetable slots matching this class+section+subject
   await db.prepare('UPDATE timetables SET teacher_id = ?, teacher_name = ? WHERE class_name = ? AND section = ? AND subject = ?')
-    .run(emp.id, emp.name, className, section, subjectName);
+    .run(emp.id, emp.name, storedClass.name, section, subjectName);
 
-  const alloc = await db.prepare('SELECT * FROM teacher_allocations WHERE class_name = ? AND section = ? AND subject_name = ?').get(className, section, subjectName);
+  const alloc = await db.prepare('SELECT * FROM teacher_allocations WHERE class_name = ? AND section = ? AND subject_name = ?').get(storedClass.name, section, subjectName);
   res.status(201).json({ allocation: alloc });
+});
+
+// ==================== TEACHER SUBMISSIONS (Read-only) ====================
+router.get('/assignments', async (_req: AuthenticatedRequest, res: Response) => {
+  const assignments = await db.prepare('SELECT * FROM assignments ORDER BY created_at DESC').all();
+  res.json({ assignments });
+});
+
+router.get('/results', async (_req: AuthenticatedRequest, res: Response) => {
+  const results = await db.prepare('SELECT * FROM results ORDER BY class_name, section, student_name').all();
+  res.json({ results });
+});
+
+router.get('/photos', async (_req: AuthenticatedRequest, res: Response) => {
+  const photos = await db.prepare('SELECT * FROM uploaded_photos ORDER BY created_at DESC').all();
+  res.json({ photos: await withFileLinks(photos, 'image_url') });
 });
 
 // ==================== ATTENDANCE SYSTEM & PROCESSING ====================
 router.get('/attendance/system', async (_req: AuthenticatedRequest, res: Response) => {
-  const today = new Date().toISOString().split('T')[0];
+  const today = schoolToday();
   const teacherLogs = await db.prepare('SELECT * FROM teacher_attendance WHERE date = ? ORDER BY check_in_time DESC').all(today);
   const allTeacherLogs = await db.prepare('SELECT * FROM teacher_attendance ORDER BY date DESC').all();
   const attendanceEvents = await db.prepare('SELECT e.*, p.name AS teacher_name FROM teacher_attendance_events e JOIN employees p ON p.id = e.employee_id ORDER BY e.captured_at DESC LIMIT 100').all() as any[];
-  const geotaggedTeacherAttendance = await Promise.all(attendanceEvents.map(async (event) => ({ ...event, photo_url: await signedAttendancePhoto(event.photo_url) })));
-  const studentLogs = await db.prepare('SELECT * FROM student_attendance ORDER BY date DESC, period_number ASC LIMIT 50').all();
+  const geotaggedTeacherAttendance = await Promise.all(attendanceEvents.map(async (event) => ({
+    ...event,
+    // One unavailable photo must not hide every attendance record.
+    photo_url: await signedAttendancePhoto(event.photo_url).catch((error) => {
+      console.error('Attendance photo link failed:', error);
+      return null;
+    })
+  })));
+  const studentLogs = await db.prepare('SELECT * FROM student_attendance ORDER BY date DESC, period_number ASC, class_name, section LIMIT 200').all();
   const settingsRows = await db.prepare('SELECT * FROM system_settings').all() as Array<{ key: string; value: string }>;
   const settings: Record<string, string> = {};
   for (const r of settingsRows) settings[r.key] = r.value;
@@ -435,7 +548,7 @@ router.get('/attendance/system', async (_req: AuthenticatedRequest, res: Respons
     settings: {
       manualAttendanceOverride: settings.manual_attendance_override === 'true',
       attendanceOnHolidays: settings.attendance_on_holidays === 'true',
-      academicSession: settings.academic_session || 'AY 2024-25',
+      academicSession: settings.academic_session || '',
       campusName: settings.campus_name || 'School of Scholars, Katol'
     }
   });
@@ -487,15 +600,22 @@ router.post('/teachers/:id/mark-absent', async (req: AuthenticatedRequest, res: 
   const computedDay = dayOfWeek || dayNames[new Date(targetDate + 'T00:00:00').getDay()];
   const day = computedDay === 'Sun' ? 'Mon' : computedDay;
 
-  // Identify all timetable slots for that teacher on that day
-  await db.prepare(`
-    UPDATE timetables SET is_absent_slot = 1, substitution_date = ?
-    WHERE teacher_id = ? AND day_of_week = ?
-  `).run(targetDate, emp.id, day);
-
-  const affectedSlots = await db
-    .prepare('SELECT * FROM timetables WHERE teacher_id = ? AND day_of_week = ? ORDER BY period_number ASC')
-    .all(emp.id, day);
+  // Identify all timetable slots for that teacher on that day. A substitute chosen for
+  // another date does not carry over, and a past date leaves the timetable unchanged.
+  const slotDate = computedDay === 'Sun' ? addDays(targetDate, 1) : targetDate;
+  let affectedSlots: any[] = [];
+  if (slotDate >= schoolToday()) {
+    await db.prepare(`
+      UPDATE timetables SET is_absent_slot = 1, substitution_date = ?,
+        substitute_teacher_id = CASE WHEN substitution_date = ? THEN substitute_teacher_id END,
+        substitute_teacher_name = CASE WHEN substitution_date = ? THEN substitute_teacher_name END,
+        substitute_subject = CASE WHEN substitution_date = ? THEN substitute_subject END
+      WHERE teacher_id = ? AND day_of_week = ?
+    `).run(slotDate, slotDate, slotDate, slotDate, emp.id, day);
+    affectedSlots = await db
+      .prepare('SELECT * FROM timetables WHERE teacher_id = ? AND day_of_week = ? ORDER BY period_number ASC')
+      .all(emp.id, day);
+  }
 
   await logAudit(req.user!.userId, 'admin', 'MARK_TEACHER_ABSENT', 'employees', emp.id, `Marked ${emp.name} absent on ${targetDate} (${day}); ${affectedSlots.length} slots affected`);
 
@@ -685,7 +805,7 @@ router.post('/substitutions/assign', async (req: AuthenticatedRequest, res: Resp
       substitute_subject = ?,
       substitution_date = COALESCE(substitution_date, ?)
     WHERE id = ?
-  `).run(subTeacher.id, subTeacher.name, subSubject, new Date().toISOString().split('T')[0], slot.id);
+  `).run(subTeacher.id, subTeacher.name, subSubject, nextDateFor(slot.day_of_week), slot.id);
 
   await logAudit(
     req.user!.userId,
@@ -772,7 +892,8 @@ router.get('/reports/preview', async (req: AuthenticatedRequest, res: Response) 
   else if (empFilter === 'admin') empSql += " AND department = 'Admin'";
 
   const employees = await db.prepare(empSql).all() as any[];
-  const att = await db.prepare('SELECT * FROM teacher_attendance ORDER BY date DESC').all() as any[];
+  const [from, to] = reportDates(dateRange);
+  const att = await db.prepare('SELECT * FROM teacher_attendance WHERE date BETWEEN ? AND ? ORDER BY date DESC').all(from, to) as any[];
 
   const rows = employees.map((e) => {
     const log = att.find(a => a.employee_id === e.employee_id || a.employee_name === e.name);

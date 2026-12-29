@@ -1,31 +1,17 @@
 import { Router, Response } from 'express';
 import multer from 'multer';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { db, logAudit } from '../db/database.js';
-import { photosDir, studentsDir } from '../storage.js';
+import { removeFiles, saveFile, withFileLinks } from '../storage.js';
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
+import { canonicalSchoolClassName, ensureSchoolClass, listSchoolClasses, renameEmptySchoolSection, SCHOOL_CLASSES, schoolClassStorageNames } from '../school-classes.js';
 
 const router = Router();
 router.use(requireAuth, requireRole('teacher'));
 
-const photoStorage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, photosDir),
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname) || '.jpg';
-    cb(null, `geo-${Date.now()}-${Math.floor(Math.random() * 1000)}${ext}`);
-  }
-});
-
-const studentPhotoStorage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, studentsDir),
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname) || '.jpg';
-    cb(null, `stu-${Date.now()}-${Math.floor(Math.random() * 1000)}${ext}`);
-  }
-});
-
 const uploadPhoto = multer({
-  storage: photoStorage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024 }
 });
 const uploadAttendancePhoto = multer({ storage: multer.memoryStorage(), limits: { fileSize: 12 * 1024 * 1024 } });
@@ -50,12 +36,25 @@ async function signedAttendancePhoto(path: string): Promise<string> {
   return url;
 }
 
+/** The status of a Supabase Storage reply. Errors can carry the real code in the body. */
+async function storageStatus(response: globalThis.Response): Promise<number> {
+  if (response.ok) return response.status;
+  const body = await response.clone().json().catch(() => null) as { statusCode?: string } | null;
+  return Number(body?.statusCode) || response.status;
+}
+
 const uploadStudentPhoto = multer({
-  storage: studentPhotoStorage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024 }
 });
 
-async function getEmployee(req: AuthenticatedRequest) {
+// One unavailable photo must not hide the whole screen.
+const attendancePhotoLink = (photoPath: string) => signedAttendancePhoto(photoPath).catch((error) => {
+  console.error('Attendance photo link failed:', error);
+  return null;
+});
+
+export async function getEmployee(req: AuthenticatedRequest) {
   let emp = await db.prepare('SELECT * FROM employees WHERE user_id = ?').get(req.user!.userId) as any;
   if (!emp && req.user!.employeeId) {
     emp = await db.prepare('SELECT * FROM employees WHERE id = ?').get(req.user!.employeeId) as any;
@@ -63,7 +62,7 @@ async function getEmployee(req: AuthenticatedRequest) {
   return emp;
 }
 
-async function getTeacherAssignedScope(emp: any) {
+export async function getTeacherAssignedScope(emp: any) {
   const allocRows = await db
     .prepare('SELECT class_name, section, subject_name FROM teacher_allocations WHERE teacher_id = ?')
     .all(emp.id) as Array<{ class_name: string; section: string; subject_name: string }>;
@@ -175,7 +174,7 @@ router.get('/dashboard', async (req: AuthenticatedRequest, res: Response) => {
     .prepare("SELECT COUNT(*) as cnt FROM leave_applications WHERE employee_id = ? AND status = 'Pending'")
     .get(emp.id) as { cnt: number }).cnt;
   const attendanceEvents = await db.prepare('SELECT * FROM teacher_attendance_events WHERE employee_id = ? ORDER BY captured_at DESC LIMIT 10').all(emp.id) as any[];
-  const geotaggedAttendance = await Promise.all(attendanceEvents.map(async (event) => ({ ...event, photo_url: await signedAttendancePhoto(event.photo_url) })));
+  const geotaggedAttendance = await Promise.all(attendanceEvents.map(async (event) => ({ ...event, photo_url: await attendancePhotoLink(event.photo_url) })));
 
   res.json({
     teacher: {
@@ -212,7 +211,7 @@ router.get('/profile', async (req: AuthenticatedRequest, res: Response) => {
       ...emp,
       assignedSections: JSON.parse(emp.assigned_sections || '[]'),
       subjects: JSON.parse(emp.subjects || '[]'),
-      address: profile?.address || 'Civil Lines, Katol',
+      address: profile?.address ?? null,
       designation: profile?.designation || emp.role_title
     }
   });
@@ -228,8 +227,137 @@ router.get('/classes', async (req: AuthenticatedRequest, res: Response) => {
   const allocations = await db
     .prepare('SELECT * FROM teacher_allocations WHERE teacher_id = ?')
     .all(emp.id);
-  const classes = await db.prepare('SELECT * FROM classes').all();
-  res.json({ allocations, classes });
+  const classes = await listSchoolClasses();
+  const managedClassNames = [...new Set(allocations
+    .map((allocation: any) => canonicalSchoolClassName(allocation.class_name))
+    .filter((name): name is string => !!name))];
+  const managedPairs = allocations.map((allocation: any) => ({
+    className: canonicalSchoolClassName(allocation.class_name),
+    section: allocation.section
+  })).filter((pair: any) => !!pair.className);
+  res.json({ allocations, classes, managedClassNames, managedPairs });
+});
+
+router.post('/sections', async (req: AuthenticatedRequest, res: Response) => {
+  const emp = await getEmployee(req);
+  if (!emp) { res.status(404).json({ error: 'Teacher profile not found.' }); return; }
+  const className = typeof req.body?.className === 'string' ? req.body.className.trim() : '';
+  const sectionName = typeof req.body?.sectionName === 'string' ? req.body.sectionName.trim() : '';
+  if (!(SCHOOL_CLASSES as readonly string[]).includes(className)) {
+    res.status(400).json({ error: 'Choose a class from Nursery through Class 10.' });
+    return;
+  }
+  if (!/^[\p{L}\p{N}][\p{L}\p{N} _-]{0,15}$/u.test(sectionName)) {
+    res.status(400).json({ error: 'Enter a section name with up to 16 letters, numbers, spaces, hyphens, or underscores.' });
+    return;
+  }
+  const storageNames = schoolClassStorageNames(className);
+  const sourceAllocations = await db.prepare(`
+    SELECT subject_name FROM teacher_allocations WHERE teacher_id = ? AND class_name IN (${storageNames.map(() => '?').join(', ')})
+  `).all(emp.id, ...storageNames) as Array<{ subject_name: string }>;
+  if (!sourceAllocations.length) {
+    res.status(403).json({ error: 'You may add sections only to a class currently assigned to you.' });
+    return;
+  }
+
+  const client = await db.connect();
+  let transactionOpen = false;
+  let section: { id: string; className: string; name: string };
+  try {
+    await client.query('BEGIN');
+    transactionOpen = true;
+    const schoolClass = await ensureSchoolClass(className, client);
+    await db.prepare('SELECT id FROM classes WHERE id = ? FOR UPDATE', client).get(schoolClass.id);
+    const duplicate = await db.prepare('SELECT id FROM sections WHERE class_id = ? AND lower(name) = lower(?)', client)
+      .get(schoolClass.id, sectionName);
+    if (duplicate) {
+      await client.query('ROLLBACK');
+      transactionOpen = false;
+      res.status(409).json({ error: `${className} already has a section named ${sectionName}.` });
+      return;
+    }
+    const id = `sec-${randomUUID()}`;
+    await db.prepare('INSERT INTO sections (id, class_id, name) VALUES (?, ?, ?)', client).run(id, schoolClass.id, sectionName);
+    for (const allocation of sourceAllocations) {
+      await db.prepare(`
+        INSERT INTO teacher_allocations (id, teacher_id, teacher_name, class_name, section, subject_name)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT (class_name, section, subject_name) DO NOTHING
+      `, client).run(`alloc-${randomUUID()}`, emp.id, emp.name, schoolClass.name, sectionName, allocation.subject_name);
+    }
+    await client.query('COMMIT');
+    transactionOpen = false;
+    section = { id, className, name: sectionName };
+  } catch (error: any) {
+    if (transactionOpen) await client.query('ROLLBACK');
+    if (error?.code === '23505') {
+      res.status(409).json({ error: `${className} already has a section named ${sectionName}.` });
+      return;
+    }
+    throw error;
+  } finally {
+    client.release();
+  }
+  try { await logAudit(req.user!.userId, 'teacher', 'CREATE_SECTION', 'sections', section.id, `Added ${className} Section ${sectionName}`); }
+  catch (error) { console.error('Section created, but audit logging failed:', error); }
+  res.status(201).json({ section });
+});
+
+router.patch('/sections', async (req: AuthenticatedRequest, res: Response) => {
+  const emp = await getEmployee(req);
+  if (!emp) { res.status(404).json({ error: 'Teacher profile not found.' }); return; }
+  const className = typeof req.body?.className === 'string' ? req.body.className.trim() : '';
+  const sectionName = typeof req.body?.sectionName === 'string' ? req.body.sectionName.trim() : '';
+  const newName = typeof req.body?.newName === 'string' ? req.body.newName.trim() : '';
+  if (!(SCHOOL_CLASSES as readonly string[]).includes(className)) {
+    res.status(400).json({ error: 'Choose a class from Nursery through Class 10.' });
+    return;
+  }
+  if (!/^[\p{L}\p{N}][\p{L}\p{N} _-]{0,15}$/u.test(sectionName) || !/^[\p{L}\p{N}][\p{L}\p{N} _-]{0,15}$/u.test(newName)) {
+    res.status(400).json({ error: 'Enter valid section names with up to 16 letters, numbers, spaces, hyphens, or underscores.' });
+    return;
+  }
+  if (sectionName.toLocaleLowerCase() === newName.toLocaleLowerCase()) {
+    res.status(400).json({ error: 'Choose a different section name.' });
+    return;
+  }
+
+  const client = await db.connect();
+  let transactionOpen = false;
+  let section: { id: string; className: string; name: string } | undefined;
+  try {
+    await client.query('BEGIN');
+    transactionOpen = true;
+    const storageNames = schoolClassStorageNames(className);
+    const assigned = await db.prepare(`
+      SELECT id FROM teacher_allocations
+      WHERE teacher_id = ? AND class_name IN (${storageNames.map(() => '?').join(', ')}) AND lower(section) = lower(?)
+    `, client).get(emp.id, ...storageNames, sectionName);
+    if (!assigned) {
+      await client.query('ROLLBACK');
+      transactionOpen = false;
+      res.status(403).json({ error: 'You may rename only sections assigned to you.' });
+      return;
+    }
+    const result = await renameEmptySchoolSection(className, sectionName, newName, client);
+    if (!result.ok) {
+      await client.query('ROLLBACK');
+      transactionOpen = false;
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    section = result.section;
+    await client.query('COMMIT');
+    transactionOpen = false;
+  } catch (error) {
+    if (transactionOpen) await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+  try { await logAudit(req.user!.userId, 'teacher', 'RENAME_SECTION', 'sections', section!.id, `Renamed ${className} Section ${sectionName} to ${newName}`); }
+  catch (error) { console.error('Section renamed, but audit logging failed:', error); }
+  res.json({ section });
 });
 
 // GET /api/teacher/assigned-options
@@ -323,6 +451,10 @@ router.post('/students', uploadStudentPhoto.single('profilePhoto'), async (req: 
     res.status(400).json({ error: 'Student Full Name, Roll Number, Class, and Section are required.' });
     return;
   }
+  if (!gender || !['Male', 'Female', 'Other'].includes(gender)) {
+    res.status(400).json({ error: 'Choose a valid student gender.' });
+    return;
+  }
 
   if (cleanPhone && cleanPhone.replace(/\D/g, '').length < 10) {
     res.status(400).json({ error: 'A valid 10-digit mobile number is required.' });
@@ -334,6 +466,14 @@ router.post('/students', uploadStudentPhoto.single('profilePhoto'), async (req: 
     res.status(403).json({
       error: `Unauthorized: ${cleanClass} Section ${cleanSection} is not assigned to your teaching profile.`
     });
+    return;
+  }
+  const validSection = await db.prepare(`
+    SELECT s.id FROM sections s JOIN classes c ON c.id = s.class_id
+    WHERE c.name = ? AND lower(s.name) = lower(?)
+  `).get(cleanClass, cleanSection);
+  if (!validSection) {
+    res.status(400).json({ error: `Section ${cleanSection} does not exist in ${cleanClass}.` });
     return;
   }
 
@@ -359,8 +499,9 @@ router.post('/students', uploadStudentPhoto.single('profilePhoto'), async (req: 
   }
 
   const id = `std-${Date.now()}`;
-  const validGender = gender && ['Male', 'Female', 'Other'].includes(gender) ? gender : 'Male';
-  const profilePhotoUrl = req.file ? `/uploads/students/${req.file.filename}` : null;
+  const profilePhotoUrl = req.file
+    ? await saveFile(`students/${id}${path.extname(req.file.originalname) || '.jpg'}`, req.file.buffer, req.file.mimetype)
+    : null;
 
   await db.prepare(`
     INSERT INTO students (
@@ -372,10 +513,10 @@ router.post('/students', uploadStudentPhoto.single('profilePhoto'), async (req: 
     finalAdmissionNo,
     cleanRoll,
     cleanName,
-    validGender,
+    gender,
     cleanClass,
     cleanSection,
-    parentName?.trim() || 'Guardian',
+    parentName?.trim() || null,
     cleanPhone,
     profilePhotoUrl,
     emp.id
@@ -390,7 +531,7 @@ router.post('/students', uploadStudentPhoto.single('profilePhoto'), async (req: 
     `Teacher ${emp.name} enrolled ${cleanName} (${cleanClass}-${cleanSection}, Roll ${cleanRoll}, ID ${finalAdmissionNo})`
   );
 
-  const created = await db.prepare('SELECT *, 0 AS face_enrolled FROM students WHERE id = ?').get(id);
+  const [created] = await withFileLinks(await db.prepare('SELECT *, 0 AS face_enrolled FROM students WHERE id = ?').all(id), 'profile_photo_url');
   res.status(201).json({ student: created });
 });
 
@@ -536,7 +677,7 @@ router.get('/attendance/history', async (req: AuthenticatedRequest, res: Respons
     params.push(subject);
   }
 
-  sql += ' ORDER BY date DESC, period_number ASC, CAST(roll_no AS INTEGER) ASC';
+  sql += " ORDER BY date DESC, period_number ASC, CAST(NULLIF(regexp_replace(roll_no, '[^0-9]', '', 'g'), '') AS INTEGER) ASC NULLS LAST, roll_no ASC";
   const records = await db.prepare(sql).all(...params);
   res.json({ records });
 });
@@ -611,7 +752,7 @@ router.post('/assignments', async (req: AuthenticatedRequest, res: Response) => 
 
 // Results / Marks Entry
 router.get('/results', async (_req: AuthenticatedRequest, res: Response) => {
-  const resultRows = await db.prepare('SELECT * FROM results ORDER BY class_name, section, CAST(roll_no AS INTEGER) ASC').all();
+  const resultRows = await db.prepare("SELECT * FROM results ORDER BY class_name, section, CAST(NULLIF(regexp_replace(roll_no, '[^0-9]', '', 'g'), '') AS INTEGER) ASC NULLS LAST, roll_no ASC").all();
   const results = resultRows.map((r: any) => ({ ...r, marks: JSON.parse(r.marks_json) }));
   res.json({ results });
 });
@@ -626,6 +767,11 @@ router.post('/results', async (req: AuthenticatedRequest, res: Response) => {
   const stu = await db.prepare('SELECT * FROM students WHERE id = ?').get(studentId) as any;
   if (!stu) {
     res.status(404).json({ error: 'Student not found.' });
+    return;
+  }
+  const emp = await getEmployee(req);
+  if (!emp || !(await getTeacherAssignedScope(emp)).hasAccess(stu.class_name, stu.section)) {
+    res.status(403).json({ error: 'This student is not in a class assigned to you.' });
     return;
   }
 
@@ -695,7 +841,7 @@ router.get('/photos', async (req: AuthenticatedRequest, res: Response) => {
   const photos = await db
     .prepare('SELECT * FROM uploaded_photos WHERE uploaded_by_user_id = ? ORDER BY created_at DESC')
     .all(req.user!.userId);
-  res.json({ photos });
+  res.json({ photos: await withFileLinks(photos, 'image_url') });
 });
 
 router.post('/photos', uploadPhoto.single('photo'), async (req: AuthenticatedRequest, res: Response) => {
@@ -723,8 +869,6 @@ router.post('/photos', uploadPhoto.single('photo'), async (req: AuthenticatedReq
     return;
   }
 
-  const fileUrl = `/uploads/photos/${req.file.filename}`;
-
   const id = `pho-${Date.now()}`;
   const now = new Date();
   if (!capturedDate || !capturedTime) {
@@ -733,6 +877,8 @@ router.post('/photos', uploadPhoto.single('photo'), async (req: AuthenticatedReq
   }
   const cDate = capturedDate;
   const cTime = capturedTime;
+  const ext = path.extname(req.file.originalname) || '.jpg';
+  const photoPath = await saveFile(`photos/${req.user!.userId}/${id}-${Math.floor(Math.random() * 1000)}${ext}`, req.file.buffer, req.file.mimetype);
 
   await db.prepare(`
     INSERT INTO uploaded_photos (id, uploaded_by_user_id, uploaded_by_name, teacher_id, class_name, section, attendance_id, title, image_url, latitude, longitude, captured_date, captured_time, location_details)
@@ -746,7 +892,7 @@ router.post('/photos', uploadPhoto.single('photo'), async (req: AuthenticatedReq
     req.body.section?.trim() || null,
     req.body.attendanceId?.trim() || null,
     title?.trim() || 'Campus Activity Photo',
-    fileUrl,
+    photoPath,
     lat,
     lng,
     cDate,
@@ -755,7 +901,7 @@ router.post('/photos', uploadPhoto.single('photo'), async (req: AuthenticatedReq
   );
 
   await logAudit(req.user!.userId, 'teacher', 'UPLOAD_GEOTAG_PHOTO', 'uploaded_photos', id, `Lat:${lat}, Lng:${lng}`);
-  const created = await db.prepare('SELECT * FROM uploaded_photos WHERE id = ?').get(id);
+  const [created] = await withFileLinks(await db.prepare('SELECT * FROM uploaded_photos WHERE id = ?').all(id), 'image_url');
   res.status(201).json({ photo: created });
 });
 
@@ -771,7 +917,7 @@ router.get('/self-service/status', async (req: AuthenticatedRequest, res: Respon
     .prepare('SELECT * FROM teacher_attendance WHERE employee_id = ? AND date = ?')
     .get(emp.id, today);
   const events = await db.prepare('SELECT * FROM teacher_attendance_events WHERE employee_id = ? ORDER BY captured_at DESC LIMIT 60').all(emp.id) as any[];
-  const signedEvents = await Promise.all(events.map(async (event) => ({ ...event, photo_url: await signedAttendancePhoto(event.photo_url) })));
+  const signedEvents = await Promise.all(events.map(async (event) => ({ ...event, photo_url: await attendancePhotoLink(event.photo_url) })));
   res.json({ record: record || null, events: signedEvents });
 });
 
@@ -788,16 +934,27 @@ router.post('/self-service/geotagged', uploadAttendancePhoto.single('photo'), as
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
   if (!supabaseUrl || !serviceKey) { res.status(503).json({ error: 'Supabase Storage is not configured on the backend.' }); return; }
 
+  const day = captured.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  const priorEvent = await db.prepare(`SELECT id FROM teacher_attendance_events
+    WHERE employee_id = ? AND attendance_type = ?
+      AND (captured_at AT TIME ZONE 'Asia/Kolkata')::date = ?::date`).get(emp.id, attendanceType, day);
+  if (priorEvent) {
+    res.status(409).json({ error: attendanceType === 'Check-In' ? 'Check-In has already been submitted today.' : 'This attendance type has already been submitted today.' });
+    return;
+  }
+
   const id = `tae-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
   const bucket = process.env.SUPABASE_ATTENDANCE_BUCKET || 'teacher-attendance';
   const ext = req.file.mimetype === 'image/png' ? 'png' : 'jpg';
   const objectPath = `${emp.id}/${captured.toISOString().slice(0, 10)}/${id}.${ext}`;
+  const photoUrl = objectPath;
   const storageHeaders = { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` };
   const base = `${supabaseUrl.replace(/\/$/, '')}/storage/v1`;
   const bucketCheck = await fetch(`${base}/bucket/${encodeURIComponent(bucket)}`, { headers: storageHeaders });
-  if (bucketCheck.status === 404) {
+  // Supabase reports a missing bucket as HTTP 400 with statusCode "404" in the body.
+  if (await storageStatus(bucketCheck) === 404) {
     const create = await fetch(`${base}/bucket`, { method: 'POST', headers: { ...storageHeaders, 'Content-Type': 'application/json' }, body: JSON.stringify({ id: bucket, name: bucket, public: false, file_size_limit: 12582912, allowed_mime_types: ['image/jpeg', 'image/png'] }) });
-    if (!create.ok && create.status !== 409) { res.status(502).json({ error: 'Could not prepare Supabase attendance photo storage.' }); return; }
+    if (!create.ok && await storageStatus(create) !== 409) { res.status(502).json({ error: 'Could not prepare Supabase attendance photo storage.' }); return; }
   } else if (!bucketCheck.ok) { res.status(502).json({ error: 'Supabase Storage is unavailable.' }); return; }
   else {
     const bucketInfo = await bucketCheck.json() as { public?: boolean };
@@ -811,24 +968,27 @@ router.post('/self-service/geotagged', uploadAttendancePhoto.single('photo'), as
     method: 'POST', headers: { ...storageHeaders, 'Content-Type': req.file.mimetype, 'x-upsert': 'false' }, body: new Blob([new Uint8Array(req.file.buffer)])
   });
   if (!stored.ok) { res.status(502).json({ error: 'Photo upload to Supabase Storage failed. Retry with the same captured photo.' }); return; }
-  const photoUrl = objectPath;
-  const previewUrl = await signedAttendancePhoto(photoUrl);
 
-  const client = await db.connect();
+  let client;
+  let transactionOpen = false;
+  let commitStarted = false;
   try {
+    client = await db.connect();
     await client.query('BEGIN');
+    transactionOpen = true;
     const events = await client.query('SELECT attendance_type FROM teacher_attendance_events WHERE employee_id = $1 AND (captured_at AT TIME ZONE \'Asia/Kolkata\')::date = ($2::timestamptz AT TIME ZONE \'Asia/Kolkata\')::date FOR UPDATE', [emp.id, captured.toISOString()]);
     const hasIn = events.rows.some((row: any) => row.attendance_type === 'Check-In');
     const hasOut = events.rows.some((row: any) => row.attendance_type === 'Check-Out');
     if ((attendanceType === 'Check-In' && hasIn) || (attendanceType === 'Check-Out' && (!hasIn || hasOut))) {
       await client.query('ROLLBACK');
+      transactionOpen = false;
+      await removeFiles([photoUrl], bucket);
       res.status(409).json({ error: attendanceType === 'Check-In' ? 'Check-In has already been submitted today.' : hasOut ? 'Check-Out has already been submitted today.' : 'Check in before submitting Check-Out.' });
       return;
     }
     const addressValue = address.trim().slice(0, 1000);
     await client.query(`INSERT INTO teacher_attendance_events (id, employee_id, user_id, attendance_type, photo_url, latitude, longitude, address, photo_metadata, captured_at, attendance_status)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,'Present')`, [id, emp.id, req.user!.userId, attendanceType, photoUrl, latitude, longitude, addressValue, (() => { try { const parsed = JSON.parse(photoMetadata || '{}'); return JSON.stringify(parsed && typeof parsed === 'object' ? parsed : {}); } catch { return '{}'; } })(), captured.toISOString()]);
-    const day = captured.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
     const time = captured.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' });
     const photoColumn = attendanceType === 'Check-In' ? 'check_in_photo_url' : 'check_out_photo_url';
     const capturedColumn = attendanceType === 'Check-In' ? 'check_in_captured_at' : 'check_out_captured_at';
@@ -839,15 +999,20 @@ router.post('/self-service/geotagged', uploadAttendancePhoto.single('photo'), as
     } else {
       await client.query(`UPDATE teacher_attendance SET ${timeColumn}=$1,latitude=$2,longitude=$3,location_details=$4,${photoColumn}=$5,${capturedColumn}=$6,submitted_at=NOW() WHERE employee_id=$7 AND date=$8`, [time, latitude, longitude, addressValue, photoUrl, captured.toISOString(), emp.id, day]);
     }
+    commitStarted = true;
     await client.query('COMMIT');
+    transactionOpen = false;
     try { await logAudit(req.user!.userId, 'teacher', 'SUBMIT_GEOTAGGED_ATTENDANCE', 'teacher_attendance_events', id, `${attendanceType} at ${latitude}, ${longitude}`); }
     catch (auditError) { console.error('Attendance saved, but audit logging failed:', auditError); }
-    res.status(201).json({ event: { id, attendance_type: attendanceType, photo_url: previewUrl, latitude, longitude, address: addressValue, captured_at: captured.toISOString(), submitted_at: new Date().toISOString(), attendance_status: 'Present' } });
   } catch (error: any) {
-    await client.query('ROLLBACK');
+    if (transactionOpen && client) await client.query('ROLLBACK');
+    if (!commitStarted) await removeFiles([photoUrl], bucket);
     if (error?.code === '23505') { res.status(409).json({ error: 'This attendance type has already been submitted today.' }); return; }
     throw error;
-  } finally { client.release(); }
+  } finally { client?.release(); }
+
+  const previewUrl = await attendancePhotoLink(photoUrl);
+  res.status(201).json({ event: { id, attendance_type: attendanceType, photo_url: previewUrl, latitude, longitude, address: address.trim().slice(0, 1000), captured_at: captured.toISOString(), submitted_at: new Date().toISOString(), attendance_status: 'Present' } });
 });
 
 router.post('/self-service/check-in', async (req: AuthenticatedRequest, res: Response) => {

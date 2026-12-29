@@ -1,7 +1,7 @@
 import { Router, Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
 import { db, logAudit } from '../db/database.js';
-import { AuthenticatedRequest, requireAuth, signToken, UserRole } from '../middleware/auth.js';
+import { AuthenticatedRequest, passwordVersion, requireAuth, signToken, UserRole } from '../middleware/auth.js';
 
 const router = Router();
 
@@ -121,7 +121,7 @@ router.post('/login', async (req: Request, res: Response) => {
     classAssigned
   };
 
-  const token = signToken(payload);
+  const token = signToken({ ...payload, pv: passwordVersion(user.password_hash) });
 
   await logAudit(user.id, user.role, 'LOGIN', 'users', user.id, `Logged in via ${clientApp || 'api'}`);
 
@@ -134,38 +134,6 @@ router.post('/login', async (req: Request, res: Response) => {
       avatarUrl: profile?.avatar_url
     }
   });
-});
-
-// Development-only password bypass. It issues a real short-lived token for a seeded user.
-router.post('/dev-login', async (req: Request, res: Response) => {
-  if (process.env.NODE_ENV === 'production' || process.env.DEV_AUTH_BYPASS !== 'true') {
-    res.status(404).json({ error: 'Development login is disabled.' });
-    return;
-  }
-  const { role, clientApp } = req.body as { role?: string; clientApp?: string };
-  if (!['admin', 'teacher', 'student'].includes(role || '')) {
-    res.status(400).json({ error: 'Select a valid development role.' });
-    return;
-  }
-  if ((clientApp === 'admin-app' && role !== 'admin') || (clientApp === 'teacher-student-app' && role === 'admin')) {
-    res.status(403).json({ error: 'Selected role is unavailable in this app.' });
-    return;
-  }
-  const selectedRole = role as UserRole;
-  const user = await db.prepare('SELECT * FROM users WHERE role = ? AND is_active = 1 ORDER BY id LIMIT 1').get(selectedRole) as UserRow | undefined;
-  if (!user) {
-    res.status(404).json({ error: `No active ${role} development account is available.` });
-    return;
-  }
-  const profile = await db.prepare('SELECT * FROM profiles WHERE user_id = ?').get(user.id) as { full_name: string; phone?: string; designation?: string; avatar_url?: string; address?: string } | undefined;
-  const employee = role === 'teacher' ? await db.prepare('SELECT id, assigned_class FROM employees WHERE user_id = ?').get(user.id) as { id: string; assigned_class: string } | undefined : undefined;
-  const student = role === 'student' ? await db.prepare('SELECT id, class_name, section FROM students WHERE user_id = ?').get(user.id) as { id: string; class_name: string; section: string } | undefined : undefined;
-  const payload = {
-    userId: user.id, email: user.email, role: selectedRole, name: profile?.full_name || user.email,
-    employeeId: employee?.id, studentId: student?.id,
-    classAssigned: employee?.assigned_class || (student ? `${student.class_name}-${student.section}` : undefined)
-  };
-  res.json({ token: signToken(payload), user: { ...payload, phone: profile?.phone, designation: profile?.designation, avatarUrl: profile?.avatar_url, address: profile?.address } });
 });
 
 router.get('/me', requireAuth, async (req: AuthenticatedRequest, res: Response) => {

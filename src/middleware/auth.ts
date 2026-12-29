@@ -1,5 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
+import { createHash } from 'node:crypto';
 import jwt from 'jsonwebtoken';
+import { db } from '../db/database.js';
 
 export type UserRole = 'admin' | 'teacher' | 'student';
 
@@ -11,6 +13,8 @@ export interface AuthPayload {
   employeeId?: string;
   studentId?: string;
   classAssigned?: string;
+  /** Changes with the password, so a password reset ends older sessions. */
+  pv?: string;
 }
 
 export interface AuthenticatedRequest extends Request {
@@ -23,11 +27,14 @@ export function signToken(payload: AuthPayload): string {
   return jwt.sign(payload, JWT_SECRET, { expiresIn: '24h' });
 }
 
+export const passwordVersion = (passwordHash: string) =>
+  createHash('sha256').update(passwordHash).digest('hex').slice(0, 12);
+
 export function verifyToken(token: string): AuthPayload {
   return jwt.verify(token, JWT_SECRET) as AuthPayload;
 }
 
-export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+export async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     res.status(401).json({ error: 'Authentication required. Please log in.' });
@@ -35,13 +42,26 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
   }
 
   const token = authHeader.slice(7).trim();
+  let decoded: AuthPayload;
   try {
-    const decoded = verifyToken(token);
-    req.user = decoded;
-    next();
+    decoded = verifyToken(token);
   } catch {
     res.status(401).json({ error: 'Invalid or expired authentication token.' });
+    return;
   }
+  try {
+    // A deactivated account, or one whose password was reset, is signed out at once.
+    const account = await db.prepare('SELECT is_active, password_hash FROM users WHERE id = ?').get(decoded.userId);
+    if (!account?.is_active || (decoded.pv && decoded.pv !== passwordVersion(account.password_hash))) {
+      res.status(401).json({ error: 'Your session has ended. Please sign in again.' });
+      return;
+    }
+  } catch (error) {
+    next(error);
+    return;
+  }
+  req.user = decoded;
+  next();
 }
 
 export function requireRole(...allowedRoles: UserRole[]) {

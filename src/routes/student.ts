@@ -1,5 +1,6 @@
 import { Router, Response } from 'express';
 import { db } from '../db/database.js';
+import { withFileLinks } from '../storage.js';
 import { AuthenticatedRequest, requireAuth, requireRole } from '../middleware/auth.js';
 
 const router = Router();
@@ -34,7 +35,7 @@ router.get('/dashboard', async (req: AuthenticatedRequest, res: Response) => {
     if (r.status === 'Half Day') return acc + 0.5;
     return acc;
   }, 0);
-  const attendancePct = totalMarked > 0 ? Number(((presentUnits / totalMarked) * 100).toFixed(1)) : 94.5;
+  const attendancePct = totalMarked > 0 ? Number(((presentUnits / totalMarked) * 100).toFixed(1)) : null;
 
   const assignments = await db
     .prepare('SELECT * FROM assignments WHERE class_name = ? AND section = ? ORDER BY due_date ASC')
@@ -48,6 +49,10 @@ router.get('/dashboard', async (req: AuthenticatedRequest, res: Response) => {
     .prepare('SELECT * FROM timetables WHERE class_name = ? AND section = ? AND day_of_week = ? ORDER BY period_number ASC')
     .all(student.class_name, student.section, day);
 
+  const { cnt: totalSubjects } = await db
+    .prepare('SELECT COUNT(DISTINCT subject)::int AS cnt FROM timetables WHERE class_name = ? AND section = ? AND is_recess = 0')
+    .get(student.class_name, student.section) as { cnt: number };
+
   const notices = await db
     .prepare("SELECT * FROM notices WHERE target_audience IN ('All', 'Students') ORDER BY date DESC, created_at DESC LIMIT 5")
     .all();
@@ -57,14 +62,16 @@ router.get('/dashboard', async (req: AuthenticatedRequest, res: Response) => {
     .all(student.id);
   const results = resultRows.map((r: any) => ({ ...r, marks: JSON.parse(r.marks_json) }));
 
+  const [studentWithPhoto] = await withFileLinks([student], 'profile_photo_url');
   res.json({
-    student,
+    student: studentWithPhoto,
     kpis: {
       attendancePercentage: attendancePct,
-      totalSubjects: 6,
+      totalSubjects,
       pendingTasks: assignments.length,
-      upcomingExam: 'Unit Test II',
-      upcomingExamDate: '18 Dec'
+      // Exam dates are not stored anywhere yet.
+      upcomingExam: null,
+      upcomingExamDate: null
     },
     todayDay: day,
     timetable,
@@ -81,7 +88,8 @@ router.get('/profile', async (req: AuthenticatedRequest, res: Response) => {
     res.status(404).json({ error: 'Student profile not found.' });
     return;
   }
-  res.json({ student });
+  const [studentWithPhoto] = await withFileLinks([student], 'profile_photo_url');
+  res.json({ student: studentWithPhoto });
 });
 
 // GET /api/student/attendance (own attendance only)
@@ -100,7 +108,7 @@ router.get('/attendance', async (req: AuthenticatedRequest, res: Response) => {
   const absent = records.filter(r => r.status === 'Absent').length;
   const halfDay = records.filter(r => r.status === 'Half Day').length;
   const total = records.length;
-  const percentage = total > 0 ? Number((((present + halfDay * 0.5) / total) * 100).toFixed(1)) : 94.5;
+  const percentage = total > 0 ? Number((((present + halfDay * 0.5) / total) * 100).toFixed(1)) : null;
 
   res.json({
     summary: { present, absent, halfDay, total, percentage },
